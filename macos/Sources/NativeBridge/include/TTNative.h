@@ -8,7 +8,7 @@ typedef struct { const uint8_t *bytes; int width, height, stride; int64_t index;
 typedef struct { double x, y, confidence; } TTDetection;
 const char *tt_last_error(void);
 int tt_last_error_is_hardware_decode(void);
-TTReader *tt_reader_open(const char *path, int rotation, int hdr, double fps, int videoToolbox);
+TTReader *tt_reader_open(const char *path, int rotation, int hdr, double fps, int videoToolbox, double analysisFPSLimit);
 int tt_reader_next(TTReader *, TTFrame *);
 int tt_reader_seek(TTReader *, double seconds);
 void tt_reader_close(TTReader *);

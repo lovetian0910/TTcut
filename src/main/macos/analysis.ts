@@ -117,7 +117,9 @@ export async function startMacAnalysis(window: BrowserWindow, value: AnalysisOpt
   void (async () => {
     let terminal: AppEvent; let data: AnalysisResultV1 | undefined; let createdCache: string | undefined; let saved = false;
     try {
-      const hardwareDecode = (await loadSettings()).mac_hardware_decode === true;
+      const settings = await loadSettings();
+      const hardwareDecode = settings.mac_hardware_decode === true;
+      const limitAnalysisFPS = settings.mac_limit_analysis_fps !== false;
       const originalIdentity = await identity(value.videoPath);
       const source = await probeMacVideo(value.videoPath, controller.signal);
       await logLine(taskId, 'INFO', `Analysis input: ${JSON.stringify({
@@ -126,7 +128,7 @@ export async function startMacAnalysis(window: BrowserWindow, value: AnalysisOpt
         variableFrameRate: source.variable_frame_rate,
         calibrationMethod: value.calibrationChoice.method, analysisMode: 'full',
         rallyRecognitionMethod: 'continuous_visibility', confidenceThreshold: 0.30,
-        normalizeVariableFrameRate: value.normalizeVariableFrameRate,
+        normalizeVariableFrameRate: value.normalizeVariableFrameRate, limitAnalysisFPS,
       })}`).catch(() => undefined);
       let calibration: Calibration; let table: TableAnalysis | undefined;
       const progress = (event: NativeEvent) => send(window, { type: 'progress', data: {
@@ -172,7 +174,10 @@ export async function startMacAnalysis(window: BrowserWindow, value: AnalysisOpt
           await logLine(taskId, 'WARN', String(error));
         } finally { await rm(partial, { force: true }); }
       }
-      const result = await callNative('TTcutWorker', { ...base, operation: 'analyze', hardwareDecode, video: video.native_video, calibration: nativeCalibration(calibration) }, { taskId, onProgress: progress });
+      const result = await callNative('TTcutWorker', {
+        ...base, operation: 'analyze', hardwareDecode, limitAnalysisFPS,
+        video: video.native_video, calibration: nativeCalibration(calibration),
+      }, { taskId, onProgress: progress });
       if (!result.roi || !result.visibilityRallies || !result.bounceTimes || result.rallyTimebaseVersion !== 1 || !result.observedPauses) throw new Error('NATIVE_ANALYSIS_RESULT_MISSING');
       const roi = result.roi;
       const bounceTimes = [...new Set(result.bounceTimes)].sort((a, b) => a - b);

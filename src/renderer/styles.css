@@ -522,6 +522,7 @@ td input { accent-color: var(--blue); }
 .update-detail { grid-column: 1 / -1; padding-top: 10px; border-top: 1px solid var(--line); }
 .setting-card, .actions-card { min-height: 84px; padding: 18px; display: flex; align-items: center; gap: 14px; }
 .setting-card .glass-radio-group { margin-left: auto; }
+.glass-radio-group.analysis-frame-rate { display: grid; grid-template-columns: repeat(2, 1fr); flex: none; width: max-content; }
 .hardware-settings > h2 { padding: 18px 18px 0; }
 .hardware-settings .setting-card + .setting-card { border-top: 1px solid var(--line); }
 .hardware-settings strong { font-size: 13px; }

@@ -313,6 +313,25 @@ describe('App workflow notices and multi-task entry', () => {
     expect(screen.getByText('INVALID_INPUT')).toBeVisible();
   });
 
+  it('defaults Mac analysis to 30 FPS and allows source frames independently of hardware decoding', async () => {
+    Object.defineProperty(window.ttcut, 'platform', { value: 'darwin' });
+    render(<App />);
+    fireEvent.click(await screen.findByRole('button', { name: '设置' }));
+    const rate = within(screen.getByRole('radiogroup', { name: '分析帧率' }));
+    expect(rate.getByRole('radio', { name: '最高 30 FPS' })).toBeChecked();
+    fireEvent.click(rate.getByRole('radio', { name: '原始帧率' }));
+    await waitFor(() => expect(rate.getByRole('radio', { name: '原始帧率' })).toBeChecked());
+    expect(window.ttcut.saveSettings).toHaveBeenLastCalledWith(expect.objectContaining({
+      mac_limit_analysis_fps: false, normalize_variable_frame_rate: false,
+    }));
+    const decode = within(screen.getByRole('radiogroup', { name: '分析时使用硬件解码' }));
+    expect(decode.getByRole('radio', { name: '关闭' })).toBeChecked();
+    fireEvent.click(rate.getByRole('radio', { name: '最高 30 FPS' }));
+    await waitFor(() => expect(window.ttcut.saveSettings).toHaveBeenLastCalledWith(
+      expect.objectContaining({ mac_limit_analysis_fps: true }),
+    ));
+  });
+
   it('keeps Mac hardware decoding and encoding independent and off by default', async () => {
     Object.defineProperty(window.ttcut, 'platform', { value: 'darwin' });
     render(<App />);
@@ -335,6 +354,7 @@ describe('App workflow notices and multi-task entry', () => {
     fireEvent.click(await screen.findByRole('button', { name: '设置' }));
 
     expect(screen.queryByRole('heading', { name: '硬件加速' })).toBeNull();
+    expect(screen.queryByRole('radiogroup', { name: '分析帧率' })).toBeNull();
     const timingCard = document.querySelector('.timing-settings-card');
     expect(timingCard).not.toBeNull();
     expect(document.querySelectorAll('.timing-settings-card')).toHaveLength(1);

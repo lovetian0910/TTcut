@@ -6,8 +6,8 @@ public struct ObservedPause: Codable, Equatable, Sendable {
 }
 
 /// PR #115's decision clock, adapted to the native continuous-visibility detector.
-/// Inference keeps every decoded observation. Only decisions are capped at 30 Hz;
-/// selected observations retain their real timestamps, including missing detections.
+/// Analysis may already have selected the nearest frames before inference.
+/// Keep original timestamps and indices, including for missing detections.
 public enum SourceTimeRallies {
   public static let version = 1
   public static let maximumClockHz = 30.0

@@ -44,6 +44,16 @@ describe('settings migration', () => {
     });
   });
 
+  it('persists both Mac frame rate choices and rejects non-boolean values', async () => {
+    const defaults = await loadSettings();
+    for (const mac_limit_analysis_fps of [false, true]) {
+      const settings = { ...defaults, mac_limit_analysis_fps };
+      await saveSettings(settings);
+      expect(await loadSettings()).toEqual(settings);
+    }
+    await expect(saveSettings({ ...defaults, mac_limit_analysis_fps: 'false' })).rejects.toThrow();
+  });
+
   it('saves settings without an export strategy atomically', async () => {
     const settings = {
       language: 'zh-CN' as const, calibration_method: 'automatic' as const,

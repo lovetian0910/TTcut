@@ -763,6 +763,23 @@ export function App() {
                   ))}
                 </article>
               )}
+              {isMac && (
+                <article className="card setting-card">
+                  <div><h2>{t.analysisFrameRate}</h2><p>{t.analysisFrameRateDetail}</p></div>
+                  <GlassRadioGroup
+                    ariaLabel={t.analysisFrameRate}
+                    className="analysis-frame-rate"
+                    idPrefix="settings-analysis-frame-rate"
+                    name="settings-analysis-frame-rate"
+                    onChange={(mac_limit_analysis_fps) => void saveRolls({ mac_limit_analysis_fps })}
+                    options={[
+                      { value: true, label: t.analysisUpTo30 },
+                      { value: false, label: t.analysisOriginal },
+                    ] as const}
+                    value={settings.mac_limit_analysis_fps !== false}
+                  />
+                </article>
+              )}
               <article className="card setting-card">
                 <div>
                   <h2>{t.normalizeVariableFrameRate}</h2>

@@ -254,6 +254,7 @@ public struct AnalysisRequest: Codable, Sendable {
   public var stage1Confidence = 0.3
   public var stage2Confidence = 0.7
   public var hardwareDecode: Bool?
+  public var limitAnalysisFPS: Bool?
   public var rallyRecognitionMethod: RallyRecognitionMethod?
   public var modelsDirectory: String
   public init(taskID: String, operation: String, video: VideoInfo, modelsDirectory: String) {

@@ -23,11 +23,12 @@ final class Decoder {
     if tt_last_error_is_hardware_decode() != 0 { return VideoToolboxFailure(reason: error) }
     return error
   }
-  init(_ video: VideoInfo, videoToolbox: Bool = false) throws {
+  init(_ video: VideoInfo, videoToolbox: Bool = false, analysisFPSLimit: Double = 0) throws {
     self.video = video
     guard
       let handle = tt_reader_open(
-        video.path, Int32(video.rotation), video.hdr == .sdr ? 0 : 1, video.fps, videoToolbox ? 1 : 0)
+        video.path, Int32(video.rotation), video.hdr == .sdr ? 0 : 1, video.fps,
+        videoToolbox ? 1 : 0, analysisFPSLimit)
     else { throw Self.readerError() }
     self.handle = handle
   }
@@ -129,6 +130,7 @@ final class Inference {
 
 final class Worker {
   let request: AnalysisRequest
+  private var lastAnalysisFrame = 0
   init(_ request: AnalysisRequest) { self.request = request }
   func emit(_ event: WorkerEvent) {
     do {
@@ -138,6 +140,11 @@ final class Worker {
     } catch { exit(74) }
   }
   func progress(_ stage: String, _ current: Int, _ total: Int) {
+    // A software retry replays earlier frames within this same analysis task.
+    if stage == "analysis" {
+      guard current > lastAnalysisFrame else { return }
+      lastAnalysisFrame = current
+    }
     var event = WorkerEvent(type: "progress", taskID: request.taskID)
     event.stage = stage
     event.current = current
@@ -216,7 +223,7 @@ final class Worker {
   }
   func trajectories(
     calibration: Calibration, predictor: Inference, threshold: Float, intervals: [CutRange]?,
-    roi requestedROI: AnalysisROI? = nil, videoToolbox: Bool = false
+    roi requestedROI: AnalysisROI? = nil, videoToolbox: Bool = false, analysisFPSLimit: Double = 0
   ) async throws -> [TrajectoryPoint] {
     let roi = try requestedROI ?? AnalysisROI(calibration: calibration)
     var points: [TrajectoryPoint] = []
@@ -249,10 +256,14 @@ final class Worker {
         }
       }
     }
-    let source = try PredictionJobs(video: request.video, roi: roi, intervals: intervals, videoToolbox: videoToolbox)
+    let source = try PredictionJobs(
+      video: request.video, roi: roi, intervals: intervals, videoToolbox: videoToolbox,
+      analysisFPSLimit: analysisFPSLimit)
     defer { source.close() }
     typealias Pending = (job: PredictionJob, task: Task<MLMultiArray?, Error>)
     var pending: [Pending] = []
+    let stage = intervals != nil ? "refinement_analysis" : request.mode == .twoStage ? "candidate_analysis" : "analysis"
+    var lastReported = 0
     func submit() throws -> Bool {
       guard let job = try source.next() else { return false }
       let task = Task.detached(priority: .userInitiated) { () throws -> MLMultiArray? in
@@ -274,8 +285,10 @@ final class Worker {
           try autoreleasepool { try consume(output, channels: first.job.channels, targets: first.job.targets) }
         }
         let current = first.job.progressIndex + 1
-        if current % 30 == 0 || current >= total {
-          progress(intervals != nil ? "refinement_analysis" : request.mode == .twoStage ? "candidate_analysis" : "analysis", current, total)
+        // Selected source indices can skip every multiple of 30, including the last frame.
+        if current - lastReported >= 30 && current < total {
+          progress(stage, current, total)
+          lastReported = current
         }
         _ = try submit()
       }
@@ -284,6 +297,7 @@ final class Worker {
       for item in pending { _ = await item.task.result }
       throw error
     }
+    progress(stage, total, total)
     return points
   }
   func run() async throws {
@@ -313,13 +327,15 @@ final class Worker {
       : baseROI
     let useVideoToolbox = request.hardwareDecode == true && continuous
       && request.mode == .full && request.video.canAttemptHardwareDecode
+    let limitFPS = request.limitAnalysisFPS == true && continuous && request.mode == .full
     func firstPass(videoToolbox: Bool) async throws -> [TrajectoryPoint] {
       try await trajectories(
         calibration: calibration, predictor: predictor,
         threshold: Float(
           continuous ? VisibilityRallies.confidenceThreshold
             : request.mode == .twoStage ? request.stage1Confidence : request.confidence),
-        intervals: nil, roi: analysisROI, videoToolbox: videoToolbox)
+        intervals: nil, roi: analysisROI, videoToolbox: videoToolbox,
+        analysisFPSLimit: limitFPS ? SourceTimeRallies.maximumClockHz : 0)
     }
     var points: [TrajectoryPoint]
     do {

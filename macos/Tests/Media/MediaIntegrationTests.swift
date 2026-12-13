@@ -1,5 +1,5 @@
 import TTNative
-import TTcutCore
+@testable import TTcutCore
 import XCTest
 
 @testable import TTcutMedia
@@ -51,6 +51,30 @@ final class MediaIntegrationTests: XCTestCase {
     if audio { args += ["-c:a", "aac", "-ac", "2"] }
     _ = try await ProcessRunner.run(paths.ffmpeg, args + [url.path])
   }
+  func testAnalysisSamplingKeepsNearestSourceFramesIncludingLastTick() async throws {
+    let folder = try workspace()
+    for fps in [24, 30, 50, 60, 120] {
+      let source = folder.appendingPathComponent("sampling-\(fps).mp4")
+      try await generate(source, size: "320x180", duration: "1", fps: String(fps), audio: false)
+      func read(_ limit: Double) throws -> [TrajectoryPoint] {
+        let reader = try XCTUnwrap(tt_reader_open(source.path, 0, 0, Double(fps), 0, limit))
+        defer { tt_reader_close(reader) }
+        var frames = [TrajectoryPoint]()
+        var frame = TTFrame()
+        while true {
+          let status = tt_reader_next(reader, &frame)
+          if status == 0 { return frames }
+          guard status > 0 else { throw TTError("DECODE_FAILED", String(cString: tt_last_error())) }
+          frames.append(TrajectoryPoint(frame: Int(frame.index), time: frame.time))
+        }
+      }
+      let original = try read(0)
+      XCTAssertEqual(original.count, fps)
+      let sampled = try read(SourceTimeRallies.maximumClockHz)
+      XCTAssertEqual(sampled, try SourceTimeRallies.clock(original).source, "source fps: \(fps)")
+    }
+  }
+
   func testPreviewConvertsActualFullRangeAndIgnoresLongerAudioTail() async throws {
     let folder = try workspace()
     let source = folder.appendingPathComponent("full-range-audio-tail.mp4")
@@ -123,7 +147,7 @@ final class MediaIntegrationTests: XCTestCase {
       try await exporter.merged(
         video: video, ranges: [CutRange(0.25, 1.75)], destination: output, strategy: .compatible)
       _ = try await exporter.validate(output, source: video, duration: 1.5, segments: 1)
-      let reader = try XCTUnwrap(tt_reader_open(source.path, 0, 1, video.fps, 0))
+      let reader = try XCTUnwrap(tt_reader_open(source.path, 0, 1, video.fps, 0, 0))
       defer { tt_reader_close(reader) }
       var frame = TTFrame()
       XCTAssertEqual(tt_reader_next(reader, &frame), 1, String(cString: tt_last_error()))
@@ -421,7 +445,7 @@ final class MediaIntegrationTests: XCTestCase {
     XCTAssertEqual(video.colorTransfer, "smpte2084")
     XCTAssertEqual(video.bitDepth, 10)
     XCTAssertEqual(video.frameCount, 24)
-    let reader = try XCTUnwrap(tt_reader_open(source.path, 0, 1, video.fps, 0))
+    let reader = try XCTUnwrap(tt_reader_open(source.path, 0, 1, video.fps, 0, 0))
     defer { tt_reader_close(reader) }
     var decoded = 0
     while true {

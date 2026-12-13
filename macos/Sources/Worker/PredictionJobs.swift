@@ -10,7 +10,7 @@ struct PredictionJob: Sendable {
 }
 
 /// Four queued windows plus four in-flight predictions. The producer owns the
-/// decoder; all queue state is protected by condition. No frame dropping.
+/// decoder; all queue state is protected by condition. No queued windows are dropped.
 final class PredictionJobs: @unchecked Sendable {
   private let condition = NSCondition()
   private let completed = DispatchSemaphore(value: 0)
@@ -19,8 +19,11 @@ final class PredictionJobs: @unchecked Sendable {
   private var finished = false
   private var failure: Error?
 
-  init(video: VideoInfo, roi: AnalysisROI, intervals: [CutRange]?, videoToolbox: Bool) throws {
-    let decoder = try Decoder(video, videoToolbox: videoToolbox)
+  init(
+    video: VideoInfo, roi: AnalysisROI, intervals: [CutRange]?, videoToolbox: Bool,
+    analysisFPSLimit: Double
+  ) throws {
+    let decoder = try Decoder(video, videoToolbox: videoToolbox, analysisFPSLimit: analysisFPSLimit)
     DispatchQueue(label: "ttcut.fp16.decode", qos: .userInitiated).async {
       defer {
         self.condition.lock()

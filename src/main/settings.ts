@@ -41,6 +41,7 @@ export async function loadSettings(): Promise<AppSettings> {
       normalize_variable_frame_rate: typeof raw.normalize_variable_frame_rate === 'boolean'
         ? raw.normalize_variable_frame_rate
         : defaults.normalize_variable_frame_rate,
+      ...(typeof raw.mac_limit_analysis_fps === 'boolean' && { mac_limit_analysis_fps: raw.mac_limit_analysis_fps }),
       ...(typeof raw.mac_hardware_decode === 'boolean' && { mac_hardware_decode: raw.mac_hardware_decode }),
       ...(typeof raw.mac_hardware_encode === 'boolean' && { mac_hardware_encode: raw.mac_hardware_encode }),
       scoreboard_style: scoreboardStyleSchema.safeParse(raw.scoreboard_style).data ?? defaults.scoreboard_style,

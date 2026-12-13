@@ -26,12 +26,20 @@ static int fail(const std::string &message, int code = 0, bool hardware = false)
 }
 const char *tt_last_error() { return lastError.c_str(); }
 int tt_last_error_is_hardware_decode() { return hardwareDecodeError; }
+struct FramePosition {
+    int64_t index;
+    double time;
+};
+
 struct TTReader {
     AVFormatContext *format = nullptr;
     AVCodecContext *codec = nullptr;
     AVPacket *packet = av_packet_alloc();
     AVFrame *frame = av_frame_alloc(), *filtered = av_frame_alloc();
     AVFrame *mapped = nullptr;
+    AVFrame *pending = nullptr;
+    FramePosition candidate = {-1, 0};
+    double sampleHz = 0, lastTime = -1;
     AVFilterGraph *graph = nullptr;
     AVFilterContext *input = nullptr, *output = nullptr;
     int stream = -1, rotation = 0, hdr = 0;
@@ -40,6 +48,7 @@ struct TTReader {
     double fps = 30, start = 0;
     cv::Mat pixels;
     ~TTReader() {
+        av_frame_free(&pending);
         av_frame_free(&mapped);
         avfilter_graph_free(&graph); av_frame_free(&filtered); av_frame_free(&frame);
         av_packet_free(&packet); avcodec_free_context(&codec); avformat_close_input(&format);
@@ -50,7 +59,7 @@ static AVPixelFormat selectVideoToolbox(AVCodecContext *, const AVPixelFormat *f
         if (*formats == AV_PIX_FMT_VIDEOTOOLBOX) return *formats;
     return AV_PIX_FMT_NONE;
 }
-TTReader *tt_reader_open(const char *path, int rotation, int hdr, double fps, int videoToolbox) {
+TTReader *tt_reader_open(const char *path, int rotation, int hdr, double fps, int videoToolbox, double analysisFPSLimit) {
     auto r = std::make_unique<TTReader>();
     av_log_set_level(AV_LOG_ERROR);
     int code = avformat_open_input(&r->format, path, nullptr, nullptr);
@@ -63,6 +72,11 @@ TTReader *tt_reader_open(const char *path, int rotation, int hdr, double fps, in
     auto stream = r->format->streams[r->stream];
     r->codec = avcodec_alloc_context3(decoder);
     avcodec_parameters_to_context(r->codec, stream->codecpar);
+    if (analysisFPSLimit > 0 && fps > analysisFPSLimit) {
+        r->sampleHz = analysisFPSLimit;
+        r->pending = av_frame_alloc();
+        if (!r->pending) { fail("allocate analysis frame", AVERROR(ENOMEM)); return nullptr; }
+    }
     if (videoToolbox) {
         code = av_hwdevice_ctx_create(&r->codec->hw_device_ctx, AV_HWDEVICE_TYPE_VIDEOTOOLBOX, nullptr, nullptr, 0);
         if (code < 0) { fail("create VideoToolbox device", code, true); return nullptr; }
@@ -105,56 +119,102 @@ static int createGraph(TTReader *r) {
     code = avfilter_graph_config(r->graph, nullptr);
     return code < 0 ? fail("configure decoder filter", code) : 0;
 }
+static int receiveFrame(TTReader *r) {
+    while (true) {
+        int code = avcodec_receive_frame(r->codec, r->frame);
+        if (code == AVERROR_EOF) return 0;
+        if (code == AVERROR(EAGAIN)) {
+            if (r->eof) return fail("decoder stopped before EOF");
+            while ((code = av_read_frame(r->format, r->packet)) >= 0) {
+                if (r->packet->stream_index == r->stream) break;
+                av_packet_unref(r->packet);
+            }
+            if (code == AVERROR_EOF) {
+                r->eof = true;
+                code = avcodec_send_packet(r->codec, nullptr);
+            } else {
+                if (code < 0) return fail("read packet", code);
+                code = avcodec_send_packet(r->codec, r->packet);
+                av_packet_unref(r->packet);
+            }
+            if (code < 0) return fail("decode packet", code, r->mapped != nullptr);
+            continue;
+        }
+        if (code < 0) return fail("receive frame", code, r->mapped != nullptr);
+        return 1;
+    }
+}
+
+static int nextFrame(TTReader *r, FramePosition &position) {
+    while (true) {
+        int status = receiveFrame(r);
+        if (status < 0) return status;
+        if (status == 0) {
+            if (r->candidate.index < 0) return 0;
+            av_frame_move_ref(r->frame, r->pending);
+            position = r->candidate;
+            r->candidate.index = -1;
+            return 1;
+        }
+        int64_t pts = r->frame->best_effort_timestamp;
+        double time = pts == AV_NOPTS_VALUE ? r->index / r->fps
+            : pts * av_q2d(r->format->streams[r->stream]->time_base) - r->start;
+        position = {r->index++, std::max(0.0, time)};
+        if (!r->pending) return 1;
+
+        // Match SourceTimeRallies.clock before mapping or converting pixels.
+        // Wait for the next tick so a closer frame can replace the candidate.
+        if (position.time <= r->lastTime) return fail("non-increasing video timestamps");
+        r->lastTime = position.time;
+        auto tick = [r](double t) { return std::floor(t * r->sampleHz + 0.5); };
+        double current = tick(position.time);
+        if (r->candidate.index >= 0) {
+            if (current != tick(r->candidate.time)) {
+                std::swap(r->pending, r->frame);
+                std::swap(r->candidate, position);
+                return 1;
+            }
+            double center = current / r->sampleHz;
+            if (std::abs(r->candidate.time - center) <= std::abs(position.time - center)) {
+                av_frame_unref(r->frame);
+                continue;
+            }
+        }
+        av_frame_unref(r->pending);
+        av_frame_move_ref(r->pending, r->frame);
+        r->candidate = position;
+    }
+}
+
 int tt_reader_next(TTReader *r, TTFrame *out) {
     if (!r || !out) return fail("invalid decoder");
     try {
-        while (true) {
-            int code = avcodec_receive_frame(r->codec, r->frame);
-            if (code == AVERROR_EOF) return 0;
-            if (code == AVERROR(EAGAIN)) {
-                if (r->eof) return fail("decoder stopped before EOF");
-                while ((code = av_read_frame(r->format, r->packet)) >= 0) {
-                    if (r->packet->stream_index == r->stream) break;
-                    av_packet_unref(r->packet);
-                }
-                if (code == AVERROR_EOF) {
-                    r->eof = true;
-                    code = avcodec_send_packet(r->codec, nullptr);
-                } else {
-                    if (code < 0) return fail("read packet", code);
-                    code = avcodec_send_packet(r->codec, r->packet);
-                    av_packet_unref(r->packet);
-                }
-                if (code < 0) return fail("decode packet", code, r->mapped != nullptr);
-                continue;
-            }
-            if (code < 0) return fail("receive frame", code, r->mapped != nullptr);
-            if (r->mapped) {
-                if (r->frame->format != AV_PIX_FMT_VIDEOTOOLBOX)
-                    return fail("expected VideoToolbox frame", 0, true);
-                // FFmpeg maps the CVPixelBuffer read-only and copies the frame properties, including PTS.
-                code = av_hwframe_map(r->mapped, r->frame, AV_HWFRAME_MAP_READ);
-                if (code < 0) return fail("map VideoToolbox frame", code, true);
-                av_frame_unref(r->frame);
-                av_frame_move_ref(r->frame, r->mapped);
-                if (r->index == 0) fprintf(stderr, "TTcut decode: videotoolbox (mapped)\n");
-            }
-            if (!r->graph && createGraph(r) < 0) return -1;
-            int64_t pts = r->frame->best_effort_timestamp;
-            const double timestamp = pts == AV_NOPTS_VALUE ? r->index / r->fps : pts * av_q2d(r->format->streams[r->stream]->time_base) - r->start;
-            code = av_buffersrc_add_frame_flags(r->input, r->frame, AV_BUFFERSRC_FLAG_KEEP_REF);
-            if (code < 0) return fail("convert frame input", code);
-            code = av_buffersink_get_frame(r->output, r->filtered);
-            if (code < 0) return fail("convert frame output", code);
-            cv::Mat raw(r->filtered->height, r->filtered->width, CV_8UC3, r->filtered->data[0], r->filtered->linesize[0]);
-            if (r->rotation == 90) cv::rotate(raw, r->pixels, cv::ROTATE_90_CLOCKWISE);
-            else if (r->rotation == 180) cv::rotate(raw, r->pixels, cv::ROTATE_180);
-            else if (r->rotation == 270) cv::rotate(raw, r->pixels, cv::ROTATE_90_COUNTERCLOCKWISE);
-            else raw.copyTo(r->pixels);
-            av_frame_unref(r->filtered); av_frame_unref(r->frame);
-            *out = {r->pixels.data, r->pixels.cols, r->pixels.rows, (int)r->pixels.step, r->index++, std::max(0.0, timestamp)};
-            return 1;
+        FramePosition position;
+        int code = nextFrame(r, position);
+        if (code <= 0) return code;
+        if (r->mapped) {
+            if (r->frame->format != AV_PIX_FMT_VIDEOTOOLBOX)
+                return fail("expected VideoToolbox frame", 0, true);
+            // FFmpeg maps the CVPixelBuffer read-only and copies the frame properties, including PTS.
+            code = av_hwframe_map(r->mapped, r->frame, AV_HWFRAME_MAP_READ);
+            if (code < 0) return fail("map VideoToolbox frame", code, true);
+            av_frame_unref(r->frame);
+            av_frame_move_ref(r->frame, r->mapped);
+            if (!r->graph) fprintf(stderr, "TTcut decode: videotoolbox (mapped)\n");
         }
+        if (!r->graph && createGraph(r) < 0) return -1;
+        code = av_buffersrc_add_frame_flags(r->input, r->frame, AV_BUFFERSRC_FLAG_KEEP_REF);
+        if (code < 0) return fail("convert frame input", code);
+        code = av_buffersink_get_frame(r->output, r->filtered);
+        if (code < 0) return fail("convert frame output", code);
+        cv::Mat raw(r->filtered->height, r->filtered->width, CV_8UC3, r->filtered->data[0], r->filtered->linesize[0]);
+        if (r->rotation == 90) cv::rotate(raw, r->pixels, cv::ROTATE_90_CLOCKWISE);
+        else if (r->rotation == 180) cv::rotate(raw, r->pixels, cv::ROTATE_180);
+        else if (r->rotation == 270) cv::rotate(raw, r->pixels, cv::ROTATE_90_COUNTERCLOCKWISE);
+        else raw.copyTo(r->pixels);
+        av_frame_unref(r->filtered); av_frame_unref(r->frame);
+        *out = {r->pixels.data, r->pixels.cols, r->pixels.rows, (int)r->pixels.step, position.index, position.time};
+        return 1;
     } catch (const std::exception &e) { return fail(e.what()); }
 }
 int tt_reader_seek(TTReader *r, double seconds) {
@@ -164,6 +224,9 @@ int tt_reader_seek(TTReader *r, double seconds) {
     int code = av_seek_frame(r->format, r->stream, target, AVSEEK_FLAG_BACKWARD);
     if (code < 0) return fail("seek video", code);
     avcodec_flush_buffers(r->codec); avfilter_graph_free(&r->graph); r->input = nullptr; r->output = nullptr; r->eof = false;
+    if (r->pending) av_frame_unref(r->pending);
+    r->candidate.index = -1;
+    r->lastTime = -1;
     r->index = (int64_t)std::llround(seconds * r->fps);
     return 0;
 }
