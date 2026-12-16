@@ -1,7 +1,6 @@
 import { startMacAnalysis } from './macos/analysis';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
-import type { BrowserWindow } from 'electron';
 import {
   analysisRequestSchema,
   analysisResultSchema,
@@ -17,7 +16,7 @@ import {
   type WorkerEventV1,
 } from '../shared/contracts';
 import type { AppEvent } from '../shared/api';
-import { IPC } from '../shared/ipc';
+import { sendTaskEvent as send, type TaskTarget } from './task-events';
 import {
   beginTrackedTask,
   endTrackedTask,
@@ -42,10 +41,6 @@ import {
   targetFrameRateRatio,
   type ProcessingMediaOutcome,
 } from './processing-media';
-
-function send(window: BrowserWindow, event: AppEvent): void {
-  if (!window.isDestroyed()) window.webContents.send(IPC.taskEvent, event);
-}
 
 type WorkerFailure = Error & { code: string; logPath?: string; cancelled?: boolean };
 type ProcessingProgressMode = 'source' | 'normalized';
@@ -140,14 +135,14 @@ async function runWorker<T>(options: {
 }
 
 function emitProgress(
-  window: BrowserWindow,
+  target: TaskTarget,
   taskId: string,
   event: Extract<WorkerEventV1, { type: 'progress' }>,
   calibrationMethod: CalibrationChoice['method'],
   analysisMode: BlurBallAnalysisMode,
   processingMode: ProcessingProgressMode,
 ): void {
-  send(window, {
+  send(target, {
     type: 'progress',
     data: {
       taskId,
@@ -170,7 +165,7 @@ function workerVideoMetadata(metadata: Awaited<ReturnType<typeof probeVideo>>) {
 }
 
 export async function startAnalysis(
-  window: BrowserWindow,
+  target: TaskTarget,
   value: {
     videoPath: string;
     calibrationChoice: CalibrationChoice;
@@ -179,7 +174,7 @@ export async function startAnalysis(
     normalizeVariableFrameRate: boolean;
   },
 ): Promise<string> {
-  if (process.platform === 'darwin') return startMacAnalysis(window, value);
+  if (process.platform === 'darwin') return startMacAnalysis(target, value);
   if (hasActiveTasks()) throw new Error('TASK_BUSY');
   let sourceMetadata = await probeVideo(value.videoPath);
   if ((value.calibrationChoice.method === 'manual' || value.calibrationChoice.method === 'precalibrated')
@@ -223,7 +218,7 @@ export async function startAnalysis(
           request: calibrationRequest,
           parseResult: (data): { calibration: Calibration; table_analysis: TableAnalysis } => calibrationResultSchema.parse(data),
           onProgress: (event) => emitProgress(
-            window,
+            target,
             taskId,
             event,
             'automatic',
@@ -267,7 +262,7 @@ export async function startAnalysis(
         if (controller.cancelRequested || controller.signal.aborted) {
           throw new CfrNormalizationError('CFR_NORMALIZATION_CANCELLED', 'CFR normalization was cancelled.', true);
         }
-        send(window, {
+        send(target, {
           type: 'progress',
           data: {
             taskId,
@@ -286,7 +281,7 @@ export async function startAnalysis(
           cacheKey: null,
           cacheCreated: false,
         };
-        send(window, {
+        send(target, {
           type: 'progress',
           data: {
             taskId,
@@ -297,7 +292,7 @@ export async function startAnalysis(
         });
       } else {
         try {
-          send(window, {
+          send(target, {
             type: 'progress',
             data: {
               taskId,
@@ -312,7 +307,7 @@ export async function startAnalysis(
             encoder!,
             mediaComponents.ffmpeg!,
             controller.signal,
-            (percent) => send(window, {
+            (percent) => send(target, {
               type: 'progress',
               data: {
                 taskId,
@@ -340,7 +335,7 @@ export async function startAnalysis(
             cacheKey: null,
             cacheCreated: false,
           };
-          send(window, {
+          send(target, {
             type: 'progress',
             data: {
               taskId,
@@ -378,7 +373,7 @@ export async function startAnalysis(
         request,
         parseResult: (data): AnalysisResultV1 => analysisResultSchema.parse(data),
         onProgress: (event) => emitProgress(
-          window,
+          target,
           taskId,
           event,
           value.calibrationChoice.method,
@@ -457,7 +452,7 @@ export async function startAnalysis(
         }
       }
       endTrackedTask(taskId);
-      if (terminalEvent) send(window, terminalEvent);
+      if (terminalEvent) send(target, terminalEvent);
     }
   })();
   void logLine(taskId, 'INFO', `Analysis started for ${path.basename(sourceMetadata.path)}`);
